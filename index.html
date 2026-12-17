@@ -1,0 +1,252 @@
+/**
+ * ============================================================================
+ * ระบบจัดการข้อมูลหลังบ้าน (Backend) สำหรับเว็บแอปพลิเคชันแจ้งสิ่งของหายในโรงเรียน
+ * เชื่อมต่อกับ Google Sheets และ Google Drive
+ * ============================================================================
+ */
+
+const SHEET_ID = '1x_eNapewF9aKAM9HJFmz_gFmHsmfxM2Q6dee7ZJtMJ8';
+const FOLDER_ID = '17obhuCKoMfY8cjc2Pf9s_QdgzE8p92zd';
+const SHEET_NAME = 'LostAndFound'; // ชื่อแท็บชีต (ระบบจะสร้างให้อัตโนมัติหากยังไม่มี)
+
+/**
+ * ฟังก์ชันเริ่มต้นเมื่อมีการเรียกใช้งาน Web App (รองรับทั้งการเปิดหน้าเว็บและการดึงข้อมูล API)
+ */
+function doGet(e) {
+  try {
+    // หากมีการส่งพารามิเตอร์ action=getItems ให้ส่งข้อมูลกลับเป็น JSON (สำหรับเชื่อมต่อกับหน้าเว็บภายนอก)
+    if (e && e.parameter && e.parameter.action === 'getItems') {
+      const items = getAllItems();
+      return ContentService.createTextOutput(JSON.stringify({
+        status: 'success',
+        data: items
+      })).setMimeType(ContentService.MimeType.JSON);
+    }
+
+    // หากเปิดผ่าน URL ของ Apps Script โดยตรง ให้แสดงหน้าเว็บจากไฟล์ index.html (ถ้ามี)
+    return HtmlService.createHtmlOutputFromFile('index')
+      .setTitle('ระบบแจ้งสิ่งของหายในโรงเรียน')
+      .setXFrameOptionsMode(HtmlService.XFrameOptionsMode.ALLOWALL)
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1');
+  } catch (error) {
+    return ContentService.createTextOutput(JSON.stringify({
+      status: 'error',
+      message: error.toString()
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+/**
+ * ฟังก์ชันรับข้อมูลแบบ POST (รองรับการส่งข้อมูลผ่าน Fetch API จากหน้าเว็บ)
+ */
+function doPost(e) {
+  try {
+    const postData = JSON.parse(e.postData.contents);
+    const action = postData.action;
+
+    if (action === 'addItem') {
+      const result = addNewItem(postData.data);
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    } else if (action === 'updateStatus') {
+      const result = updateItemStatus(postData.id, postData.status, postData.claimedBy);
+      return ContentService.createTextOutput(JSON.stringify(result))
+        .setMimeType(ContentService.MimeType.JSON);
+    }
+
+    return ContentService.createTextOutput(JSON.stringify({
+      status: 'error',
+      message: 'ไม่พบคำสั่งที่ระบุ (Invalid Action)'
+    })).setMimeType(ContentService.MimeType.JSON);
+
+  } catch (error) {
+    return ContentService.createTextOutput(JSON.stringify({
+      status: 'error',
+      message: 'เกิดข้อผิดพลาดในการประมวลผล: ' + error.toString()
+    })).setMimeType(ContentService.MimeType.JSON);
+  }
+}
+
+/**
+ * เตรียมความพร้อมของชีตและหัวตาราง (สร้างอัตโนมัติหากยังไม่มี)
+ */
+function getOrCreateSheet() {
+  const ss = SpreadsheetApp.openById(SHEET_ID);
+  let sheet = ss.getSheetByName(SHEET_NAME);
+  
+  if (!sheet) {
+    sheet = ss.insertSheet(SHEET_NAME);
+    const headers = [
+      'รหัสอ้างอิง (ID)',
+      'วันที่บันทึก',
+      'ประเภทแจ้ง (หาย/พบของ)',
+      'ชื่อสิ่งของ',
+      'หมวดหมู่',
+      'รายละเอียด',
+      'สถานที่',
+      'วันที่เกิดเหตุ',
+      'ชื่อผู้แจ้ง',
+      'ชั้น/ห้อง/แผนก',
+      'ช่องทางติดต่อ',
+      'ลิงก์รูปภาพ',
+      'สถานะ',
+      'ผู้รับคืน/หมายเหตุ'
+    ];
+    sheet.appendRow(headers);
+    
+    // จัดรูปแบบหัวตารางให้สวยงาม
+    const headerRange = sheet.getRange(1, 1, 1, headers.length);
+    headerRange.setBackground('#1e3a8a')
+               .setFontColor('#ffffff')
+               .setFontWeight('bold')
+               .setHorizontalAlignment('center');
+    sheet.setFrozenRows(1);
+  }
+  return sheet;
+}
+
+/**
+ * ดึงข้อมูลรายการสิ่งของทั้งหมดจาก Google Sheets
+ */
+function getAllItems() {
+  const sheet = getOrCreateSheet();
+  const data = sheet.getDataRange().getValues();
+  const items = [];
+
+  // เริ่มอ่านข้อมูลตั้งแต่แถวที่ 2 (ข้ามหัวตาราง)
+  for (let i = 1; i < data.length; i++) {
+    const row = data[i];
+    if (!row[0]) continue; // ข้ามแถวว่าง
+
+    items.push({
+      id: row[0],
+      timestamp: row[1],
+      type: row[2],        // 'lost' (ของหาย) หรือ 'found' (พบของ)
+      itemName: row[3],
+      category: row[4],
+      description: row[5],
+      location: row[6],
+      dateOccurred: row[7],
+      reporterName: row[8],
+      reporterClass: row[9],
+      contact: row[10],
+      imageUrl: row[11],
+      status: row[12],     // 'กำลังตามหา' หรือ 'ส่งคืนแล้ว'
+      claimedBy: row[13]
+    });
+  }
+
+  // เรียงลำดับจากใหม่ไปเก่า
+  return items.reverse();
+}
+
+/**
+ * บันทึกรายการใหม่พร้อมอัปโหลดรูปภาพลง Google Drive
+ */
+function addNewItem(formData) {
+  try {
+    const sheet = getOrCreateSheet();
+    const id = 'LF-' + new Date().getTime().toString().slice(-6);
+    const timestamp = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'dd/MM/yyyy HH:mm:ss');
+    let imageUrl = '';
+
+    // ตรวจสอบว่ามีการแนบรูปภาพ (Base64) มาหรือไม่
+    if (formData.imageBase64 && formData.imageName) {
+      imageUrl = uploadImageToDrive(formData.imageBase64, formData.imageName, id);
+    }
+
+    const rowData = [
+      id,
+      timestamp,
+      formData.type || 'lost',
+      formData.itemName || '',
+      formData.category || 'อื่นๆ',
+      formData.description || '',
+      formData.location || '',
+      formData.dateOccurred || '',
+      formData.reporterName || '',
+      formData.reporterClass || '',
+      formData.contact || '',
+      imageUrl,
+      'กำลังดำเนินการ',
+      '-'
+    ];
+
+    sheet.appendRow(rowData);
+
+    return {
+      status: 'success',
+      message: 'บันทึกข้อมูลเรียบร้อยแล้ว',
+      id: id,
+      imageUrl: imageUrl
+    };
+  } catch (error) {
+    return {
+      status: 'error',
+      message: 'ไม่สามารถบันทึกข้อมูลได้: ' + error.toString()
+    };
+  }
+}
+
+/**
+ * อัปโหลดไฟล์รูปภาพลง Google Drive และตั้งค่าสิทธิ์ให้แสดงผลบนเว็บได้
+ */
+function uploadImageToDrive(base64Data, fileName, itemId) {
+  try {
+    const folder = DriveApp.getFolderById(FOLDER_ID);
+    
+    // แยกส่วนหัวข้อมูล Base64 (เช่น data:image/jpeg;base64,...)
+    const splitBase64 = base64Data.split(',');
+    const contentType = splitBase64[0].match(/:(.*?);/)[1];
+    const byteCharacters = Utilities.base64Decode(splitBase64[1]);
+    
+    const newFileName = itemId + '_' + fileName;
+    const blob = Utilities.newBlob(byteCharacters, contentType, newFileName);
+    const file = folder.createFile(blob);
+    
+    // ตั้งค่าให้ทุกคนที่มีลิงก์สามารถดูรูปภาพได้
+    file.setSharing(DriveApp.Access.ANYONE_WITH_LINK, DriveApp.Permission.VIEW);
+    
+    // คืนค่า URL สำหรับฝังรูปภาพ (Thumbnail URL ที่เสถียรและโหลดเร็ว)
+    const fileId = file.getId();
+    return 'https://drive.google.com/thumbnail?id=' + fileId + '&sz=w800';
+  } catch (error) {
+    Logger.log('Upload Error: ' + error.toString());
+    return '';
+  }
+}
+
+/**
+ * อัปเดตสถานะสิ่งของ (เช่น ส่งคืนเจ้าของแล้ว)
+ */
+function updateItemStatus(id, newStatus, claimedBy) {
+  try {
+    const sheet = getOrCreateSheet();
+    const data = sheet.getDataRange().getValues();
+
+    for (let i = 1; i < data.length; i++) {
+      if (data[i][0] === id) {
+        const rowIndex = i + 1;
+        sheet.getRange(rowIndex, 13).setValue(newStatus);
+        if (claimedBy) {
+          const timestamp = Utilities.formatDate(new Date(), 'Asia/Bangkok', 'dd/MM/yyyy HH:mm');
+          sheet.getRange(rowIndex, 14).setValue(claimedBy + ' (' + timestamp + ')');
+        }
+        return {
+          status: 'success',
+          message: 'อัปเดตสถานะเรียบร้อยแล้ว'
+        };
+      }
+    }
+
+    return {
+      status: 'error',
+      message: 'ไม่พบรหัสสิ่งของที่ระบุ'
+    };
+  } catch (error) {
+    return {
+      status: 'error',
+      message: 'เกิดข้อผิดพลาด: ' + error.toString()
+    };
+  }
+}
